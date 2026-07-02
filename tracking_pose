@@ -1,0 +1,167 @@
+# %% [markdown]
+# DG-5F 관절 추종 분석 (target vs actual)
+# - DG Manager에서 뽑은 CSV를 넣으면: 목표 vs 실제 곡선 + 추종 지표(RMSE/오버슈트/정착시간/떨림)
+# - VS Code: 이 파일 열고 각 `# %%` 블록을 Shift+Enter로 셀 실행 (Python extension 필요)
+# - 또는 그냥: python analyze_tracking.py
+
+# %%
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from pathlib import Path
+
+# ====== 설정: 여기만 네 환경에 맞게 ======
+CSV_PATH = "sample.csv"     # 뽑은 CSV 경로로 바꿔
+TIME_COL = None             # 시간 컬럼 이름. 모르면 None (자동탐색)
+TIME_UNIT = "ms"            # 시간 단위: "ms" 또는 "s" (DG Manager가 ms면 ms)
+SETTLE_BAND = 0.02          # 정착 판정 밴드 (최종값의 ±2%)
+# =========================================
+
+
+# %%
+# ---- 1) CSV 로드 + 컬럼 구조 파악 ----
+df = pd.read_csv(CSV_PATH)
+print(f"행 개수: {len(df)},  컬럼 개수: {df.shape[1]}")
+print("\n[컬럼 목록]")
+for i, c in enumerate(df.columns):
+    print(f"  {i:2d}  {c}")
+print("\n[상위 3행]")
+print(df.head(3).to_string())
+
+
+# %%
+# ---- 2) 시간축 만들기 ----
+def find_time_column(df):
+    for c in df.columns:
+        if any(k in c.lower() for k in ["time", "timestamp", "sec", "ms", "t_"]):
+            return c
+    return None
+
+tcol = TIME_COL or find_time_column(df)
+if tcol is not None:
+    t = pd.to_numeric(df[tcol], errors="coerce").to_numpy(dtype=float)
+    t = t - t[0]
+    if TIME_UNIT == "ms":
+        t = t / 1000.0  # 초로 변환
+    print(f"시간 컬럼: '{tcol}'  (총 {t[-1]:.3f} s, 샘플 {len(t)}개)")
+    dt = np.median(np.diff(t))
+    print(f"추정 샘플주기 dt={dt*1000:.2f} ms  (≈{1/dt:.0f} Hz)")
+else:
+    # 시간 컬럼 없으면 인덱스로 대체 (dt 수동 지정)
+    dt = 0.004  # 250Hz 가정. 네 제어주기에 맞게 수정
+    t = np.arange(len(df)) * dt
+    print(f"시간 컬럼 못 찾음 → 인덱스*{dt*1000:.1f}ms 로 대체 (제어주기 확인 후 수정)")
+
+
+# %%
+# ---- 3) target/actual 컬럼 짝짓기 (자동 탐색) ----
+# DG Manager 컬럼 이름을 몰라서 후보 키워드로 추정. 안 맞으면 아래 PAIRS를 수동 지정.
+TARGET_KEYS = ["target", "cmd", "command", "desired", "ref", "goal", "set"]
+ACTUAL_KEYS = ["actual", "measured", "current", "pos", "position", "joint", "angle", "enc"]
+
+def classify(col):
+    cl = col.lower()
+    # target 키워드가 우선 (예: 'joint2_target'은 target으로 분류)
+    if any(k in cl for k in TARGET_KEYS): return "target"
+    if any(k in cl for k in ACTUAL_KEYS): return "actual"
+    return None
+
+def joint_id(col):
+    # 컬럼 이름에서 숫자(관절 인덱스) 추출
+    import re
+    m = re.findall(r"\d+", col)
+    return m[-1] if m else col
+
+targets, actuals = {}, {}
+for c in df.columns:
+    if c == tcol: continue
+    kind = classify(c)
+    jid = joint_id(c)
+    if kind == "target": targets[jid] = c
+    elif kind == "actual": actuals[jid] = c
+
+PAIRS = {jid: (targets[jid], actuals[jid]) for jid in targets if jid in actuals}
+
+print("자동 탐지된 (관절 → target컬럼, actual컬럼):")
+if PAIRS:
+    for jid, (tc, ac) in PAIRS.items():
+        print(f"  관절 {jid}: target='{tc}', actual='{ac}'")
+else:
+    print("  자동 짝짓기 실패 → 아래처럼 수동 지정:")
+    print("  PAIRS = {'2': ('컬럼이름_target', '컬럼이름_actual')}")
+
+# 수동 지정하려면 이 줄 주석 풀고 채우기:
+# PAIRS = {"2": ("joint2_target", "joint2_actual")}
+
+
+# %%
+# ---- 4) 추종 지표 계산 ----
+def tracking_metrics(t, target, actual, band=SETTLE_BAND):
+    target = np.asarray(target, float); actual = np.asarray(actual, float)
+    final = target[-1]
+    # 스텝 크기 (초기→최종 목표 변화량). 0이면 정규화 대신 절대값 사용
+    step = final - actual[0]
+    rmse = float(np.sqrt(np.mean((actual - target) ** 2)))
+    sse = float(actual[-1] - final)  # 정상상태 오차
+    # 오버슈트: 최종값을 스텝 방향으로 얼마나 초과했나 (%)
+    if abs(step) > 1e-9:
+        peak = actual.max() if step > 0 else actual.min()
+        overshoot = (peak - final) / step * 100.0
+    else:
+        overshoot = 0.0
+    # 정착시간: 이후로 계속 ±band 안에 머무는 첫 시점
+    tol = abs(step) * band if abs(step) > 1e-9 else max(abs(final) * band, 1e-6)
+    settled = np.abs(actual - final) <= tol
+    settle_t = np.nan
+    for i in range(len(settled)):
+        if settled[i:].all():
+            settle_t = t[i] - t[0]; break
+    # 정착 후 떨림 (마지막 20% 구간 표준편차)
+    tail = actual[int(len(actual) * 0.8):]
+    jitter = float(np.std(tail))
+    return {
+        "RMSE": rmse, "정상상태오차": sse, "오버슈트%": overshoot,
+        "정착시간s": settle_t, "떨림std": jitter,
+    }
+
+
+# %%
+# ---- 5) 관절별 곡선 + 지표 ----
+if not PAIRS:
+    print("PAIRS 비어있음. 3번 셀에서 컬럼 수동 지정 필요.")
+else:
+    rows = []
+    n = len(PAIRS)
+    fig, axes = plt.subplots(n, 1, figsize=(9, 3 * n), squeeze=False)
+    for ax, (jid, (tc, ac)) in zip(axes[:, 0], PAIRS.items()):
+        tg = pd.to_numeric(df[tc], errors="coerce").to_numpy(float)
+        ac_ = pd.to_numeric(df[ac], errors="coerce").to_numpy(float)
+        ax.plot(t, tg, "--", label="target", linewidth=1.8)
+        ax.plot(t, ac_, "-", label="actual", linewidth=1.2)
+        ax.set_title(f"Joint {jid} tracking")
+        ax.set_xlabel("time [s]"); ax.set_ylabel("angle [deg]")
+        ax.legend(loc="best"); ax.grid(alpha=0.3)
+        m = tracking_metrics(t, tg, ac_)
+        m = {"관절": jid, **m}
+        rows.append(m)
+    plt.tight_layout()
+    plt.savefig("tracking_plot.png", dpi=130)
+    print("그래프 저장: tracking_plot.png")
+
+    metrics_df = pd.DataFrame(rows).set_index("관절")
+    print("\n[추종 지표]")
+    print(metrics_df.round(4).to_string())
+    metrics_df.to_csv("tracking_metrics.csv")
+    print("\n지표 저장: tracking_metrics.csv")
+
+
+# %% [markdown]
+# ## 게인 비교하는 법
+# 같은 포즈를 게인 세팅별로 뽑아서 각 CSV를 위로 돌린 뒤,
+# tracking_metrics.csv 들을 모아서 아래처럼 비교:
+#
+# ```python
+# base = pd.read_csv("metrics_gainBase.csv")
+# tuned = pd.read_csv("metrics_gainTuned.csv")
+# # RMSE / 오버슈트% / 정착시간s 을 세팅별로 나란히 막대그래프
+# ```
